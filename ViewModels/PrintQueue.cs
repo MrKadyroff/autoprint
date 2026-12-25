@@ -163,8 +163,11 @@ public class PrintQueueManager
     /// <summary>Задание окончательно провалилось (исчерпаны попытки) — UI может показать модалку с причиной.</summary>
     public event Action<PrintQueueItem>? JobFailedPermanently;
 
-    /// <summary>Принтер не готов, а задание ждёт в очереди — UI может подсказать пользователю подключить принтер.</summary>
-    public event Action? PrinterNotReadyWhileQueued;
+    /// <summary>
+    /// Принтер не готов, а задание ждёт в очереди (аргумент — причина). Поднимается один раз
+    /// на каждое ожидание, а не на каждую проверку.
+    /// </summary>
+    public event Action<string>? PrinterNotReadyWhileQueued;
 
     private void Say(string message)
     {
@@ -174,6 +177,14 @@ public class PrintQueueManager
 
     public int MaxAttempts { get; set; } = 3;
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>Как часто проверять неготовый принтер: первая пауза и предел, до которого она растёт.</summary>
+    public TimeSpan NotReadyDelay { get; set; } = TimeSpan.FromSeconds(3);
+    public TimeSpan NotReadyDelayMax { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>До этого момента очередь ждёт готовности принтера (порядок чеков сохраняется).</summary>
+    private DateTime _holdUntil = DateTime.MinValue;
+    private int _notReadyStreak;
 
     /// <summary>
     /// Окно дедупликации по Job.RequestId: если фронт не дождался ответа (например, порт
@@ -271,7 +282,7 @@ public class PrintQueueManager
         var item = new PrintQueueItem(job, geometry);
         Items.Add(item);
         Persist(item);
-        _signal.Release();
+        Kick();   // новый чек — повод проверить принтер сразу, не дожидаясь паузы
         return item;
     }
 
@@ -332,7 +343,7 @@ public class PrintQueueManager
         item.NextAttemptAt = DateTime.MinValue;
         item.Status = JobStatus.Queued;
         Persist(item);
-        _signal.Release();
+        Kick();
     }
 
     /// <summary>Удаляет из истории завершённые задания, КРОМЕ чеков смен/отчётов (их бережём).</summary>
@@ -350,7 +361,31 @@ public class PrintQueueManager
         }
     }
 
-    public void Kick() => _signal.Release();
+    /// <summary>Проверить очередь немедленно, не дожидаясь паузы ожидания принтера.</summary>
+    public void Kick()
+    {
+        _holdUntil = DateTime.MinValue;
+        _signal.Release();
+    }
+
+    /// <summary>
+    /// Ставит очередь на паузу до следующей проверки принтера. Раньше выключенный принтер
+    /// за несколько секунд сжигал все попытки, и чек навсегда уходил в «ошибку» — хотя фронт
+    /// уже получил «принято». Чаще всего так терялся первый чек дня (открытие кассы).
+    /// </summary>
+    private void HoldForPrinter(string reason)
+    {
+        _notReadyStreak++;
+        double sec = Math.Min(NotReadyDelay.TotalSeconds * _notReadyStreak, NotReadyDelayMax.TotalSeconds);
+        var delay = TimeSpan.FromSeconds(sec);
+        _holdUntil = DateTime.Now + delay;
+        // Запас: таймер может сработать на миллисекунды раньше _holdUntil, и цикл уснул бы снова.
+        _ = Task.Delay(delay + TimeSpan.FromMilliseconds(100)).ContinueWith(_ => _signal.Release());
+
+        if (_notReadyStreak > 1) return;   // об этом ожидании уже сообщили
+        Say($"Принтер не готов ({reason}). Чеки ждут в очереди и напечатаются автоматически.");
+        PrinterNotReadyWhileQueued?.Invoke(reason);
+    }
 
     private int _wakeScheduled;
     /// <summary>
@@ -388,6 +423,7 @@ public class PrintQueueManager
                 while (!_paused)
                 {
                     var now = DateTime.Now;
+                    if (now < _holdUntil) break;   // ждём принтер, пробуждение уже запланировано
 
                     // Берём первое задание, готовое к печати ИМЕННО сейчас (не «остывающее»
                     // после сбоя). Зависшие/сбойные с активным cooldown пропускаем — следующий
@@ -401,9 +437,15 @@ public class PrintQueueManager
                     }
 
                     // Принтер не готов / печать не настроена — ждём, попытки не тратим.
-                    if (PrintCallback is null || CanPrint?.Invoke() == false)
+                    if (PrintCallback is null)
                     {
-                        PrinterNotReadyWhileQueued?.Invoke();
+                        // Приложение ещё запускается — молча вернёмся чуть позже.
+                        _ = Task.Delay(NotReadyDelay).ContinueWith(_ => _signal.Release());
+                        break;
+                    }
+                    if (CanPrint?.Invoke() == false)
+                    {
+                        HoldForPrinter("принтер не подключён");
                         break;
                     }
 
@@ -435,12 +477,25 @@ public class PrintQueueManager
                         }
                         await printTask;   // проброс исключения печати, если было
 
+                        _notReadyStreak = 0;
+                        item.LastError = "";
                         item.Status = JobStatus.Completed;
                         Persist(item);
                         Say($"Задание #{item.Id} напечатано.");
                     }
+                    catch (PrinterNotReadyException ex)
+                    {
+                        // На принтер ничего не ушло: попытку не засчитываем, чек остаётся первым.
+                        item.Attempts--;
+                        item.LastError = ex.Message;
+                        item.Status = JobStatus.Queued;
+                        Persist(item);
+                        HoldForPrinter(ex.Message);
+                        break;
+                    }
                     catch (Exception ex)
                     {
+                        _notReadyStreak = 0;
                         item.LastError = ex.Message;
                         if (item.Attempts >= MaxAttempts)
                         {

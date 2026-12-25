@@ -58,7 +58,7 @@ public static class RawPrinterHelper
     {
         ct.ThrowIfCancellationRequested();
         if (!OpenPrinter(printerName, out IntPtr hPrinter, IntPtr.Zero))
-            throw new IOException($"Не удалось открыть принтер '{printerName}'. Код: {Marshal.GetLastWin32Error()}");
+            throw new PrinterNotReadyException($"Не удалось открыть принтер '{printerName}'. Код: {Marshal.GetLastWin32Error()}");
 
         IntPtr pUnmanaged = IntPtr.Zero;
         bool docOpen = false;
@@ -145,9 +145,19 @@ public static class RawPrinterHelper
     /// Проверяет, что принтер в спулере реально готов печатать. Без этой проверки WritePrinter
     /// успешно кладёт задание в спулер, спулер не может отдать его устройству (неверный порт,
     /// нет связи), задание виснет в состоянии Error — а приложение уже отрапортовало «напечатано».
-    /// Бросает исключение с причиной, чтобы очередь считала задание неудачным и повторила.
+    /// Бросает <see cref="PrinterNotReadyException"/> с причиной, чтобы очередь дождалась принтера.
     /// </summary>
     public static void EnsureReady(string printerName)
+    {
+        try { CheckReady(printerName); }
+        catch (System.Printing.PrintSystemException ex)
+        {
+            // Служба печати ещё не поднялась либо принтер пропал из системы.
+            throw new PrinterNotReadyException($"Принтер «{printerName}» недоступен: {ex.Message}", ex);
+        }
+    }
+
+    private static void CheckReady(string printerName)
     {
         using var server = new System.Printing.LocalPrintServer();
         using var queue = server.GetPrintQueue(printerName);
@@ -161,7 +171,7 @@ public static class RawPrinterHelper
         if (queue.IsDoorOpened) problems.Add("открыта крышка");
 
         if (problems.Count > 0)
-            throw new IOException(
+            throw new PrinterNotReadyException(
                 $"Принтер «{printerName}» не готов: {string.Join(", ", problems)}. " +
                 $"Порт: {SafePortName(queue)}.");
     }

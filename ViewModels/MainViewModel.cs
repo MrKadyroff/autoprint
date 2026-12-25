@@ -33,8 +33,7 @@ public class MainViewModel : ViewModelBase
         // чековый термопринтер (Mulex и т.п.) — НЕ первый попавшийся и НЕ виртуальный
         // (XPS/PDF/Fax) принтер. Иначе HasPrinter станет true "на постороннем" принтере,
         // и автонастройка решит, что делать больше нечего, не начав искать настоящий.
-        foreach (var p in RawPrinterHelper.InstalledPrinters()) Printers.Add(p);
-        SelectedPrinter = Printers.FirstOrDefault(PrinterDiagnostics.IsLikelyReceiptPrinter);
+        TryFindPrinter();
 
         HtmlInput = TestData.SampleHtmlPayload();
 
@@ -78,11 +77,12 @@ public class MainViewModel : ViewModelBase
             // Размер и время отправки — чтобы по логам точки было видно, какие чеки идут долго.
             FileLog.Info($"[PRINT] #{item.Id}: {bytes.Length / 1024} КБ отправлено за {sw.ElapsedMilliseconds} мс ({ActiveTarget.Kind})");
         };
-        Queue.CanPrint = () => HasPrinter;
+        // Принтера могло не быть при старте (Windows ещё грузилась) — ищем заново, пока есть чеки.
+        Queue.CanPrint = () => HasPrinter || TryFindPrinter();
         Queue.Notify = msg => Application.Current.Dispatcher.Invoke(() => { Notify(msg); AppendLog("[QUEUE] " + msg); });
         Queue.PausedChanged += _ => OnPropertyChanged(nameof(QueuePauseLabel));
         Queue.JobFailedPermanently += item => Application.Current.Dispatcher.Invoke(() => ShowJobFailedDialog(item));
-        Queue.PrinterNotReadyWhileQueued += () => Application.Current.Dispatcher.Invoke(ShowPrinterNotReadyDialog);
+        Queue.PrinterNotReadyWhileQueued += reason => Application.Current.Dispatcher.Invoke(() => ShowPrinterNotReadyDialog(reason));
 
         DiscoverDrivers();
 
@@ -594,6 +594,17 @@ public class MainViewModel : ViewModelBase
         {
             AppendLog($"[DRV] Ошибка переименования принтера: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Ищет чековый принтер среди установленных. Не бросает: при автозапуске служба печати
+    /// может ещё не работать, и исключение из конструктора не давало приложению запуститься.
+    /// </summary>
+    private bool TryFindPrinter()
+    {
+        try { RefreshPrinters(); }
+        catch (Exception ex) { FileLog.Error("Список принтеров недоступен (служба печати ещё не запущена?)", ex); }
+        return HasPrinter;
     }
 
     private void RefreshPrinters()
@@ -1411,11 +1422,11 @@ public class MainViewModel : ViewModelBase
     /// Принтер не подключён/не готов, а в очереди есть задания — подсказываем один раз
     /// в NotReadyDialogCooldown, чтобы не заваливать пользователя окнами при пачке входящих чеков.
     /// </summary>
-    private void ShowPrinterNotReadyDialog()
+    private void ShowPrinterNotReadyDialog(string reason)
     {
         if (DateTime.Now - _lastNotReadyDialogAt < NotReadyDialogCooldown) return;
         _lastNotReadyDialogAt = DateTime.Now;
-        Views.ErrorDialogWindow.ShowFor("принтер не подключён");
+        Views.ErrorDialogWindow.ShowFor(reason);
     }
 
     // ================= ВСПОМОГАТЕЛЬНОЕ =================

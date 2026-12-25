@@ -106,12 +106,16 @@ public static class RawNetworkPrinter
             // Не диспозим client синхронно (это оборвёт ещё летящий connect и даст
             // необработанное исключение на финализаторе) — гасим исход в фоне.
             _ = connect.ContinueWith(t => { _ = t.Exception; client.Dispose(); }, TaskScheduler.Default);
-            throw new TimeoutException($"Не удалось подключиться к {host}:{port} за {timeoutMs} мс.");
+            throw new PrinterNotReadyException($"Принтер {host}:{port} недоступен: нет ответа за {timeoutMs} мс.");
         }
 
         try
         {
-            await connect;
+            try { await connect; }
+            catch (SocketException ex)
+            {
+                throw new PrinterNotReadyException($"Принтер {host}:{port} недоступен: {ex.Message}", ex);
+            }
             await using var stream = client.GetStream();
             int sent = 0;
             try
@@ -138,6 +142,15 @@ public static class RawNetworkPrinter
             client.Dispose();
         }
     }
+}
+
+/// <summary>
+/// Принтер не готов, и на него не ушло ни байта (выключен, нет бумаги, нет связи).
+/// Очередь ждёт готовности и не расходует попытки: чек напечатается, когда принтер вернётся.
+/// </summary>
+public class PrinterNotReadyException : IOException
+{
+    public PrinterNotReadyException(string message, Exception? inner = null) : base(message, inner) { }
 }
 
 /// <summary>Передача чека оборвалась посередине: принтер уже получил часть данных.</summary>
