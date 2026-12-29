@@ -73,6 +73,7 @@ jobs:
           dotnet publish AutoPrint.csproj
           -c Release -r win-x64 --self-contained true
           -p:Version=${{ steps.ver.outputs.version }}
+          -p:PublishReadyToRun=true
           -p:DebugType=none -p:DebugSymbols=false
           -o publish
 

@@ -44,14 +44,25 @@ public class QueueStore
         catch (Exception ex) { FileLog.Error($"QueueStore.Delete #{id}", ex); }
     }
 
-    /// <summary>Загружает все сохранённые задания (по возрастанию Id).</summary>
-    public List<QueueRecord> LoadAll()
+    /// <summary>Наибольший номер задания на диске (по именам файлов, без чтения содержимого).</summary>
+    public int LastId()
+    {
+        try { return Directory.EnumerateFiles(Dir, "job-*.json").Select(IdOf).DefaultIfEmpty(0).Max(); }
+        catch (Exception ex) { FileLog.Error("QueueStore.LastId", ex); return 0; }
+    }
+
+    private static int IdOf(string file) =>
+        int.TryParse(Path.GetFileNameWithoutExtension(file)["job-".Length..], out int id) ? id : 0;
+
+    /// <summary>Загружает задания с номером не больше <paramref name="maxId"/> (по возрастанию Id).</summary>
+    public List<QueueRecord> LoadAll(int maxId)
     {
         var list = new List<QueueRecord>();
         try
         {
             foreach (var file in Directory.EnumerateFiles(Dir, "job-*.json"))
             {
+                if (IdOf(file) > maxId) continue;   // создано уже после запуска — есть в памяти
                 try
                 {
                     var rec = JsonSerializer.Deserialize<QueueRecord>(File.ReadAllText(file));

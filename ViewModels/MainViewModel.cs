@@ -29,6 +29,14 @@ public class MainViewModel : ViewModelBase
     {
         LoadSettingsFromConfig();   // применяем сохранённую геометрию/шрифты/QR до первого превью
 
+        // Порт открываем первым делом: пока он закрыт, фронт не может передать чек, и тот теряется.
+        // Чек, пришедший до конца запуска, дождётся UI-потока в OnJobReceivedFromNetwork.
+        _server.JobReceived += OnJobReceivedFromNetwork;
+        _server.Log += msg => AppendLog(msg);
+        _server.DeviceNameProvider = () => _config.DeviceName;
+        RestartServer();                       // старт на порту по умолчанию
+        LogStartupTime("порт открыт");
+
         // Список установленных принтеров. Автовыбираем только то, что реально похоже на
         // чековый термопринтер (Mulex и т.п.) — НЕ первый попавшийся и НЕ виртуальный
         // (XPS/PDF/Fax) принтер. Иначе HasPrinter станет true "на постороннем" принтере,
@@ -86,15 +94,18 @@ public class MainViewModel : ViewModelBase
 
         DiscoverDrivers();
 
-        _server.JobReceived += OnJobReceivedFromNetwork;
-        _server.Log += msg => AppendLog(msg);
-        _server.DeviceNameProvider = () => _config.DeviceName;
-
-        RestartServer();                       // старт на порту по умолчанию
-
         // Загружаем первый тип чека в конструктор (подставит JSON, шаблон и превью).
         _selectedDocType = DocTypes[0];
         LoadType(_selectedDocType.Type);
+        LogStartupTime("запуск завершён");
+    }
+
+    /// <summary>Пишет в лог, сколько прошло от старта процесса и от включения ПК.</summary>
+    private static void LogStartupTime(string stage)
+    {
+        using var p = System.Diagnostics.Process.GetCurrentProcess();
+        FileLog.Info($"[START] {stage}: {(DateTime.Now - p.StartTime).TotalSeconds:0.0} с от старта программы, " +
+                     $"{TimeSpan.FromMilliseconds(Environment.TickCount64).TotalMinutes:0.0} мин от включения ПК");
     }
 
     // ================= ФОРМАТЫ =================

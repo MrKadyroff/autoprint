@@ -12,7 +12,7 @@ public class PrintQueueItem : ViewModelBase
 {
     private static int _seq;
     private static int NextId() => Interlocked.Increment(ref _seq);
-    private static void EnsureSeqAtLeast(int id)
+    internal static void EnsureSeqAtLeast(int id)
     {
         int cur;
         while ((cur = _seq) < id && Interlocked.CompareExchange(ref _seq, id, cur) != cur) { }
@@ -225,17 +225,27 @@ public class PrintQueueManager
 
     public PrintQueueManager()
     {
-        LoadPersisted();
+        // Номера старых заданий занимаем сразу: новый чек не должен перезаписать файл из истории.
+        int lastId = _store.LastId();
+        PrintQueueItem.EnsureSeqAtLeast(lastId);
+        _ = LoadPersistedAsync(lastId);
         _ = RunLoopAsync();
     }
 
-    /// <summary>Восстанавливает очередь и историю с диска при старте.</summary>
-    private void LoadPersisted()
+    /// <summary>
+    /// Восстанавливает очередь и историю с диска. Чтение идёт в фоне: внутри файлов картинки
+    /// чеков, и сотни таких файлов на слабом ПК задерживали запуск — порт ещё не слушался,
+    /// и утренний чек с фронта терялся.
+    /// </summary>
+    private async Task LoadPersistedAsync(int lastId)
     {
         try
         {
-            int queued = 0;
-            foreach (var rec in _store.LoadAll())
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var records = await Task.Run(() => _store.LoadAll(lastId));
+
+            int queued = 0, pos = 0;
+            foreach (var rec in records)
             {
                 var item = PrintQueueItem.FromRecord(rec);
 
@@ -248,12 +258,12 @@ public class PrintQueueManager
                     continue;
                 }
 
-                Items.Add(item);
+                Items.Insert(pos++, item);   // история — перед чеками, пришедшими во время загрузки
                 if (item.Status == JobStatus.Queued) { queued++; _store.Save(item.ToRecord()); }
             }
             if (queued > 0) { for (int i = 0; i < queued; i++) _signal.Release(); }
-            if (Items.Count > 0)
-                Say($"Восстановлено из очереди: {Items.Count} записей ({queued} к печати).");
+            if (pos > 0)
+                Say($"Восстановлено из очереди: {pos} записей ({queued} к печати) за {sw.ElapsedMilliseconds} мс.");
         }
         catch (Exception ex) { FileLog.Error("LoadPersisted", ex); }
     }
